@@ -165,6 +165,46 @@ async function fetchPage(url, accept) {
   throw lastError
 }
 
+// A 403 that survived fetchPage's one polite retry: FF's answer, taken at
+// face value. Nothing anywhere retries it further or disguises a request.
+function isDeclined(err) {
+  return /returned 403\b/.test(String(err && err.message))
+}
+
+// SELF-HEALING: remove every feed-written row that duplicates a row the
+// page stored. Runs on EVERY run, whether or not FF answered - it reads
+// and writes only our own table - so duplicates from any cause are gone
+// within one run instead of turning the daily health check red until a
+// person cleans up by hand. See planFeedTwinRemoval for why each removal
+// loses nothing. Whole table, paged: about 3,500 rows, and twins are not
+// confined to whichever week this run happened to fetch.
+async function healFeedTwins(admin, planFeedTwinRemoval, { dryRun }) {
+  const SCAN_PAGE = 1000
+  const rows = []
+  for (let from = 0; ; from += SCAN_PAGE) {
+    const { data, error } = await admin
+      .from('economic_events')
+      .select('event_key, title, currency, event_time')
+      .order('event_key')
+      .range(from, from + SCAN_PAGE - 1)
+    if (error) throw new Error(`duplicate repair scan failed: ${error.message}`)
+    rows.push(...(data || []))
+    if (!data || data.length < SCAN_PAGE) break
+  }
+  const keys = planFeedTwinRemoval(rows)
+  if (keys.length === 0) return 0
+  if (dryRun) {
+    log(`  would remove ${keys.length} feed row(s) that duplicate a row the page stored`)
+    return 0
+  }
+  for (let i = 0; i < keys.length; i += UPSERT_CHUNK) {
+    const { error } = await admin.from('economic_events').delete().in('event_key', keys.slice(i, i + UPSERT_CHUNK))
+    if (error) throw new Error(`duplicate repair failed: ${error.message}`)
+  }
+  log(`  removed ${keys.length} feed row(s) that duplicated a row the page stored`)
+  return keys.length
+}
+
 async function storeEvents(admin, events) {
   let stored = 0
   for (let i = 0; i < events.length; i += UPSERT_CHUNK) {
@@ -414,14 +454,29 @@ function withoutHtmlOnlyColumns(event) {
 // rather than a source: if FF's markup changes under us, the card keeps
 // showing a current, correct schedule while the parser is fixed, instead
 // of silently going stale.
-async function fallbackToJsonFeed(admin, normalizeFeed) {
+async function fallbackToJsonFeed(admin, normalizeFeed, adoptStoredKeys) {
   log('HTML yielded no events - falling back to the JSON feed for this week')
   const body = await fetchPage(JSON_FEED, 'application/json')
   const { events, skipped } = normalizeFeed(JSON.parse(body))
   if (skipped > 0) log(`  json feed: skipped ${skipped} unusable record(s)`)
   if (events.length === 0) throw new Error('JSON feed fallback also produced no events')
-  const stored = await storeEvents(admin, events.map(withoutHtmlOnlyColumns))
-  log(`  json feed: stored ${stored} event(s) (schedule only - actuals left as they were)`)
+
+  // Write onto the rows the page already stored for these releases rather
+  // than beside them - see adoptStoredKeys. A failed read is a fault of
+  // ours, not FF's, so it fails the run rather than quietly writing twins.
+  const times = events.map((e) => e.event_time).sort()
+  const { data: storedRows, error: readErr } = await admin
+    .from('economic_events')
+    .select('event_key,event_time,currency,title')
+    .gte('event_time', times[0])
+    .lte('event_time', times[times.length - 1])
+  if (readErr) throw new Error(`json feed: reading stored rows failed: ${readErr.message}`)
+  const keyed = adoptStoredKeys(events, storedRows || [])
+  const adopted = keyed.filter((e, i) => e.event_key !== events[i].event_key).length
+
+  const stored = await storeEvents(admin, keyed.map(withoutHtmlOnlyColumns))
+  log(`  json feed: stored ${stored} event(s) (schedule only - actuals left as they were)`
+    + `, ${adopted} onto rows the page had already stored`)
   return stored
 }
 
@@ -435,7 +490,7 @@ async function main() {
   // see lib/econCalendarEvents.mjs's own header for why they are shared
   // rather than duplicated.
   const { parseCalendarHtml, readPageAnchor, weekUrl, monthUrl } = await import('../lib/econCalendarHtml.mjs')
-  const { normalizeFeed } = await import('../lib/econCalendarEvents.mjs')
+  const { normalizeFeed, adoptStoredKeys, planFeedTwinRemoval } = await import('../lib/econCalendarEvents.mjs')
   const { planRemoval, planIdentityDedupe, MAX_IDENTITY_DUPLICATES } = await import('../lib/econCalendarRemoval.mjs')
 
   const monthsBack = Number(process.env.CALENDAR_MONTHS_BACK || 0)
@@ -460,6 +515,9 @@ async function main() {
   let totalDeduped = 0
   let totalWithheld = 0
   let failures = 0
+  // Pages FF refused (403 after the one polite retry). Counted apart from
+  // failures because they are not one: see the exit at the end of main.
+  let declined = 0
   // Stamped once, before anything is written. A row refreshed at or after
   // this was listed by FF somewhere in THIS run - see the de-duplication
   // pass for why that is the line between "re-listed" and "still listed".
@@ -479,6 +537,14 @@ async function main() {
     try {
       pages.push({ target, html: await fetchPage(target.url, 'text/html') })
     } catch (err) {
+      if (isDeclined(err)) {
+        // FF said no. Not sent to Sentry: since 2026-12-02 it says no to
+        // GitHub's runners on every request, and one warning per run per
+        // page is exactly the noise that buried real issues there before.
+        log(`  ${target.label}: DECLINED by Forex Factory - ${err.message}`)
+        declined++
+        continue
+      }
       Sentry.captureMessage(`Economic calendar ${target.label} failed: ${err.message}`, 'warning')
       log(`  ${target.label}: FAILED - ${err.message}`)
       failures++
@@ -641,20 +707,53 @@ async function main() {
     // A floor, not a rescue: the feed keeps the schedule current while the
     // page is unavailable, but it carries no actuals, so the run is still
     // a failure of the thing this job exists to do.
-    totalStored += await fallbackToJsonFeed(admin, normalizeFeed)
+    totalStored += await fallbackToJsonFeed(admin, normalizeFeed, adoptStoredKeys)
   }
 
-  const pagesOk = targets.length - failures
-  log(`Done. ${pagesOk}/${targets.length} page(s) OK, ${totalStored} row(s) written`
+  // After every write this run made, so it sees them too. A failure here
+  // is ours (our own table), so it still fails the run - after the rest
+  // of the report, not instead of it.
+  let repairError = null
+  try {
+    totalDeduped += await healFeedTwins(admin, planFeedTwinRemoval, { dryRun })
+  } catch (err) {
+    Sentry.captureMessage(`Economic calendar: ${err.message}`, 'warning')
+    log(`  FAILED - ${err.message}`)
+    repairError = err
+  }
+
+  const pagesOk = targets.length - failures - declined
+  log(`Done. ${pagesOk}/${targets.length} page(s) OK${declined > 0 ? `, ${declined} declined by FF` : ''}, ${totalStored} row(s) written`
     + `${totalRemoved > 0 ? `, ${totalRemoved} removed` : ''}`
     + `${totalDeduped > 0 ? `, ${totalDeduped} de-duplicated` : ''}`
     + `${totalWithheld > 0 ? `, ${totalWithheld} withheld` : ''}.`)
 
-  // Red when the page gave us nothing at all, whatever the fallback then
-  // salvaged. This used to exit 0 in that case and the workflow went green
-  // while actuals quietly stopped arriving - which is exactly how a source
-  // going away stays unnoticed for a week.
-  if (pagesOk === 0) {
+  // FF REFUSING US IS AN OUTCOME, NOT A FAULT - the same call the
+  // on-demand route made in lib/econRefreshBackoff.mjs.
+  //
+  // This used to fail the run whenever the page gave nothing, on the
+  // reasoning that a green check is how a lost source goes unnoticed. It
+  // was right once. But from 2026-12-02 FF has refused the page to
+  // GitHub's runners on every request, and from then on the job failed
+  // every three hours for an outage nobody in this repo can fix by
+  // re-running it: 70-odd red runs and failure emails in under three weeks,
+  // each saying the same thing, so that a red run had stopped meaning
+  // anything at all. That is the same way a lost source goes unnoticed.
+  //
+  // So a refusal is a workflow WARNING - an annotation on the run, visible
+  // in the Actions list, no failure email - and the health check reports
+  // the outage in its own words (how long since an actual arrived). The
+  // run still fails for anything that IS ours: a page that arrived and
+  // would not parse, a write that failed, the feed floor failing too.
+  if (declined > 0) {
+    const note = `Forex Factory declined ${declined} of ${targets.length} page(s)`
+      + (totalStored > 0 ? ` - stored ${totalStored} row(s) (the schedule is current), but no actuals arrived from the declined page(s)` : ' - nothing was refreshed from them')
+    console.log(`::warning title=Forex Factory declined the calendar page::${note}`)
+  }
+
+  // Red when the page gave us nothing at all for a reason of OURS,
+  // whatever the fallback then salvaged.
+  if (pagesOk === 0 && failures > 0) {
     throw new Error(
       `No events parsed from any of ${targets.length} page(s)`
       + `${totalStored > 0 ? ` - the JSON feed floor stored ${totalStored} row(s), so the schedule is current but no actuals arrived` : ''}`
@@ -676,6 +775,7 @@ async function main() {
       + `${totalStored} row(s), but the rest of the range was not refreshed`,
     )
   }
+  if (repairError) throw repairError
 }
 
 main()

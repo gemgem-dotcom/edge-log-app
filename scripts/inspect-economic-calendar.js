@@ -156,6 +156,27 @@ function reportActuals(rows) {
   line('past, excluding holidays', pastReal.length)
   line('  with an actual', `${realWith.length}  (${pct(realWith.length, pastReal.length)})`)
 
+  // HOW LONG SINCE AN ACTUAL ARRIVED - the one number that says whether
+  // the source of actuals is alive. From 2026-12-02 FF answered GitHub's
+  // runners with a bot check on every page request; the feed kept the
+  // schedule current, every other number here still looked healthy, and
+  // the only symptom was a column that stopped filling in. So it is named
+  // outright, and raised as a workflow warning past two days (a weekend
+  // has no releases worth the name, so less would cry wolf every Monday).
+  // A warning, not a problem: re-running this job cannot fix a source
+  // that refuses us, and a check that is red every day for a known
+  // outage stops being read at all.
+  const latest = withActual.reduce((m, r) => (r.event_time > m ? r.event_time : m), '')
+  if (latest) {
+    const days = (Date.now() - Date.parse(latest)) / 86400000
+    line('latest release with an actual', `${latest}  (${days.toFixed(1)}d ago)${days > 2 ? '  <- NO ACTUALS ARRIVING' : ''}`)
+    if (days > 2) {
+      console.log(`::warning title=No economic-calendar actuals for ${Math.floor(days)} days::The latest release carrying an actual is ${latest}. The schedule is still current from the feed; the source of actuals is not answering.`)
+    }
+  } else {
+    line('latest release with an actual', 'none')
+  }
+
   const missing = pastReal.filter((r) => !r.actual).slice(-5)
   if (missing.length) {
     log('\n  most recent past events with no actual (speeches and summits are normal here)')

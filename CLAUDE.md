@@ -401,6 +401,26 @@ FF for the same page sixty times an hour, and FF started returning 403 for the
 pages we requested most. Nothing here disguises a request, and nothing that does
 should be added.
 
+**Since 2026-12-02 FF answers GitHub's runners with a bot check on every page
+request** (403, measured with `probe-forexfactory-sources.js` on 2026-12-20), so no
+actual has arrived since Dec 1. The JSON feed still answers and keeps the schedule
+current. Nothing here may get around the bot check; actuals need a different source,
+and that is the owner's call. Until then the jobs are built to stay green and heal
+themselves:
+
+- **A refusal is a workflow warning, not a failure.** The refresh job fails only for
+  faults of ours: a page that arrived and would not parse, a failed write, the feed
+  floor failing too. It failed every run for three weeks over this outage, and a check
+  that is always red stops being read.
+- **The feed writes onto the page's rows** (`adoptStoredKeys`) instead of beside them.
+  It laid down 321 duplicates while it was the only source, which is what turned the
+  health check red.
+- **Every refresh run removes feed rows that duplicate a page row**
+  (`planFeedTwinRemoval`), whether or not FF answered, so duplicates from any cause are
+  gone within one run.
+- **The health check names the outage** ("latest release with an actual ... <- NO
+  ACTUALS ARRIVING") as a warning annotation instead of failing over it.
+
 **FF declining the on-demand route is an outcome, not an error.** FF refuses Vercel's
 addresses a good deal of the time. The route used to send every refusal to Sentry and
 ask again ten minutes later: 85 events in a fortnight, none a fault in this app, burying
